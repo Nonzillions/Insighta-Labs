@@ -1,21 +1,22 @@
 import sqlite3
 import uuid
 import time
-from datetime import datetime, timezone
+import os
+from datetime import datetime
 
-# ---------------- DB CONNECTION ----------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
 def get_db():
-    conn = sqlite3.connect('profiles.db')
-    conn.row_factory = sqlite3.Row
-    return conn
+    return sqlite3.connect(os.path.join(BASE_DIR, 'profiles.db'))
 
 
-# ---------------- TABLE SETUP ----------------
 def create_tables():
     conn = get_db()
-    cursor = conn.cursor()
+    c = conn.cursor()
 
-    cursor.execute('''
+    # Profiles table
+    c.execute('''
         CREATE TABLE IF NOT EXISTS profiles (
             id TEXT PRIMARY KEY,
             name TEXT UNIQUE,
@@ -30,144 +31,165 @@ def create_tables():
         )
     ''')
 
-    # indexes for performance (important for grading)
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_gender ON profiles(gender)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_country ON profiles(country_id)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_age ON profiles(age)")
+    # Users table (NEW)
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            github_id TEXT UNIQUE,
+            username TEXT,
+            email TEXT,
+            avatar_url TEXT,
+            role TEXT DEFAULT 'analyst',
+            is_active INTEGER DEFAULT 1,
+            last_login_at TEXT,
+            created_at TEXT
+        )
+    ''')
+
+    c.execute("CREATE INDEX IF NOT EXISTS idx_gender ON profiles(gender)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_country ON profiles(country_id)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_age ON profiles(age)")
 
     conn.commit()
     conn.close()
-    print("✅ Database ready")
 
 
-# ---------------- UUID v7 (SAFE IMPLEMENTATION) ----------------
 def generate_uuid_v7():
     timestamp = int(time.time() * 1000)
-    random_part = uuid.uuid4().hex[:12]
-    return f"{timestamp:016x}-{random_part}"
+    rand = uuid.uuid4().hex[:12]
+    return f"{timestamp:x}-{rand}"
 
 
-# ---------------- QUERY ENGINE ----------------
-def get_all_profiles(filters=None, sort_by='created_at', order='asc', page=1, limit=10):
+# =========================
+# USER FUNCTIONS
+# =========================
+def save_user(user):
     conn = get_db()
-    cursor = conn.cursor()
+    c = conn.cursor()
+
+    c.execute("SELECT * FROM users WHERE github_id=?", (user['github_id'],))
+    existing = c.fetchone()
+
+    if existing:
+        c.execute("""
+            UPDATE users SET username=?, email=?, avatar_url=?, last_login_at=?
+            WHERE github_id=?
+        """, (
+            user['username'],
+            user['email'],
+            user['avatar_url'],
+            user['last_login_at'],
+            user['github_id']
+        ))
+    else:
+        c.execute('''
+            INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            user['id'],
+            user['github_id'],
+            user['username'],
+            user['email'],
+            user['avatar_url'],
+            user['role'],
+            user['is_active'],
+            user['last_login_at'],
+            user['created_at']
+        ))
+
+    conn.commit()
+    conn.close()
+
+
+def get_user_by_github_id(github_id):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT * FROM users WHERE github_id=?", (github_id,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+
+# =========================
+# PROFILE FUNCTIONS
+# =========================
+def save_profile(p):
+    conn = get_db()
+    c = conn.cursor()
+
+    c.execute("SELECT * FROM profiles WHERE name=?", (p['name'],))
+    existing = c.fetchone()
+
+    if existing:
+        conn.close()
+        return dict(zip([d[0] for d in c.description], existing)), True
+
+    c.execute('''
+        INSERT INTO profiles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', tuple(p.values()))
+
+    conn.commit()
+    conn.close()
+    return p, False
+
+
+def delete_profile(id):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("DELETE FROM profiles WHERE id=?", (id,))
+    conn.commit()
+    deleted = c.rowcount > 0
+    conn.close()
+    return deleted
+
+
+def get_all_profiles(filters, sort_by, order, page, limit):
+    conn = get_db()
+    c = conn.cursor()
 
     where = []
     params = []
 
     if filters:
-        if filters.get('gender'):
-            where.append("gender = ?")
+        if 'gender' in filters:
+            where.append("gender=?")
             params.append(filters['gender'])
 
-        if filters.get('age_group'):
-            where.append("age_group = ?")
+        if 'age_group' in filters:
+            where.append("age_group=?")
             params.append(filters['age_group'])
 
-        if filters.get('country_id'):
-            where.append("country_id = ?")
-            params.append(filters['country_id'].upper())
+        if 'country_id' in filters:
+            where.append("country_id=?")
+            params.append(filters['country_id'])
 
-        if filters.get('min_age'):
-            where.append("age >= ?")
+        if 'min_age' in filters:
+            where.append("age>=?")
             params.append(filters['min_age'])
 
-        if filters.get('max_age'):
-            where.append("age <= ?")
+        if 'max_age' in filters:
+            where.append("age<=?")
             params.append(filters['max_age'])
-
-        if filters.get('min_gender_probability'):
-            where.append("gender_probability >= ?")
-            params.append(filters['min_gender_probability'])
-
-        if filters.get('min_country_probability'):
-            where.append("country_probability >= ?")
-            params.append(filters['min_country_probability'])
 
     where_sql = " AND ".join(where) if where else "1=1"
 
-    # total count
-    cursor.execute(f"SELECT COUNT(*) as total FROM profiles WHERE {where_sql}", params)
-    total = cursor.fetchone()['total']
+    c.execute(f"SELECT COUNT(*) FROM profiles WHERE {where_sql}", params)
+    total = c.fetchone()[0]
 
     offset = (page - 1) * limit
 
-    # safe sorting
-    allowed_sort = ['age', 'created_at', 'gender_probability']
-    allowed_order = ['asc', 'desc']
-
-    if sort_by not in allowed_sort:
-        sort_by = 'created_at'
-    if order not in allowed_order:
-        order = 'asc'
-
     query = f"""
-        SELECT id, name, gender, age, age_group, country_id, created_at
-        FROM profiles
-        WHERE {where_sql}
-        ORDER BY {sort_by} {order}
-        LIMIT ? OFFSET ?
+    SELECT id, name, gender, age, age_group, country_id, created_at
+    FROM profiles
+    WHERE {where_sql}
+    ORDER BY {sort_by} {order}
+    LIMIT ? OFFSET ?
     """
 
-    cursor.execute(query, params + [limit, offset])
-    rows = cursor.fetchall()
+    c.execute(query, params + [limit, offset])
+    rows = c.fetchall()
 
     conn.close()
-    return [dict(r) for r in rows], total
 
-
-# ---------------- SINGLE PROFILE ----------------
-def get_profile_by_id(profile_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return dict(row) if row else None
-
-
-# ---------------- DELETE ----------------
-def delete_profile(profile_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
-    deleted = cursor.rowcount > 0
-    conn.commit()
-    conn.close()
-    return deleted
-
-
-# ---------------- SAVE PROFILE ----------------
-def save_profile(profile):
-    conn = get_db()
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT * FROM profiles WHERE name = ?", (profile['name'],))
-    existing = cursor.fetchone()
-
-    if existing:
-        conn.close()
-        return dict(existing), True
-
-    cursor.execute('''
-        INSERT INTO profiles (
-            id, name, gender, gender_probability, age, age_group,
-            country_id, country_name, country_probability, created_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ''', (
-        profile['id'],
-        profile['name'],
-        profile['gender'],
-        profile['gender_probability'],
-        profile['age'],
-        profile['age_group'],
-        profile['country_id'],
-        profile['country_name'],
-        profile['country_probability'],
-        profile['created_at']
-    ))
-
-    conn.commit()
-    conn.close()
-    return profile, False
+    return [dict(zip(
+        ['id','name','gender','age','age_group','country_id','created_at'], r
+    )) for r in rows], total
