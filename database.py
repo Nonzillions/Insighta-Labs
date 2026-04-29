@@ -1,17 +1,15 @@
+
 import sqlite3
 import uuid
 import time
-import os
-from datetime import datetime
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
+from datetime import datetime, timezone
 
 def get_db():
-    return sqlite3.connect(os.path.join(BASE_DIR, 'profiles.db'))
-
+    """Get database connection"""
+    return sqlite3.connect('/home/Nonzillions/stage-3/profiles.db')
 
 def create_tables():
+    """Create all necessary tables"""
     conn = get_db()
     c = conn.cursor()
 
@@ -31,7 +29,7 @@ def create_tables():
         )
     ''')
 
-    # Users table (NEW)
+    # Users table
     c.execute('''
         CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
@@ -46,44 +44,170 @@ def create_tables():
         )
     ''')
 
-    c.execute("CREATE INDEX IF NOT EXISTS idx_gender ON profiles(gender)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_country ON profiles(country_id)")
-    c.execute("CREATE INDEX IF NOT EXISTS idx_age ON profiles(age)")
+    # Refresh tokens table
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS refresh_tokens (
+            id TEXT PRIMARY KEY,
+            user_id TEXT,
+            token TEXT UNIQUE,
+            expires_at TEXT,
+            created_at TEXT
+        )
+    ''')
 
     conn.commit()
     conn.close()
-
+    print("✅ Tables created")
 
 def generate_uuid_v7():
+    """Generate UUID v7"""
     timestamp = int(time.time() * 1000)
     rand = uuid.uuid4().hex[:12]
-    return f"{timestamp:x}-{rand}"
-
-
+    return f"{timestamp:x}-{rand}"# =========================
+# REFRESH TOKEN FUNCTIONS
 # =========================
-# USER FUNCTIONS
-# =========================
-def save_user(user):
+def save_refresh_token(user_id, token, expires_at):
+    """Save a refresh token in the database"""
     conn = get_db()
     c = conn.cursor()
 
-    c.execute("SELECT * FROM users WHERE github_id=?", (user['github_id'],))
+    # Create refresh_tokens table if not exists
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS refresh_tokens (
+            id TEXT PRIMARY KEY,
+            user_id TEXT,
+            token TEXT UNIQUE,
+            expires_at TEXT,
+            created_at TEXT,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        )
+    ''')
+
+    token_id = generate_uuid_v7()
+    created_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+    c.execute('''
+        INSERT INTO refresh_tokens (id, user_id, token, expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?)
+    ''', (token_id, user_id, token, expires_at, created_at))
+
+    conn.commit()
+    conn.close()
+    return token_id
+
+
+def get_refresh_token(token):
+    """Get refresh token from database"""
+    conn = get_db()
+    c = conn.cursor()
+
+    # Ensure table exists
+    c.execute('''
+        SELECT * FROM refresh_tokens WHERE token = ?
+    ''', (token,))
+
+    row = c.fetchone()
+    conn.close()
+
+    if row:
+        return {
+            'id': row[0],
+            'user_id': row[1],
+            'token': row[2],
+            'expires_at': row[3],
+            'created_at': row[4]
+        }
+    return None
+
+
+def delete_refresh_token(token):
+    """Delete a refresh token (invalidate it)"""
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("DELETE FROM refresh_tokens WHERE token = ?", (token,))
+    deleted = c.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def delete_user_refresh_tokens(user_id):
+    """Delete all refresh tokens for a user"""
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("DELETE FROM refresh_tokens WHERE user_id = ?", (user_id,))
+    deleted = c.rowcount
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def get_user_by_id(user_id):
+    """Get user by ID"""
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+    row = c.fetchone()
+    conn.close()
+
+    if row:
+        return {
+            'id': row[0],
+            'github_id': row[1],
+            'username': row[2],
+            'email': row[3],
+            'avatar_url': row[4],
+            'role': row[5],
+            'is_active': row[6],
+            'last_login_at': row[7],
+            'created_at': row[8]
+        }
+    return None
+
+
+def get_profile_by_id(profile_id):
+    """Get profile by ID"""
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,))
+    row = c.fetchone()
+    conn.close()
+
+    if row:
+        columns = ['id', 'name', 'gender', 'gender_probability', 'age', 'age_group',
+                   'country_id', 'country_name', 'country_probability', 'created_at']
+        return dict(zip(columns, row))
+    return None
+
+
+def save_user(user):
+    """Save or update user in database"""
+    conn = get_db()
+    c = conn.cursor()
+
+    c.execute("SELECT * FROM users WHERE github_id = ?", (user['github_id'],))
     existing = c.fetchone()
 
     if existing:
-        c.execute("""
-            UPDATE users SET username=?, email=?, avatar_url=?, last_login_at=?
+        # Update existing user
+        c.execute('''
+            UPDATE users
+            SET username=?, email=?, avatar_url=?, role=?, last_login_at=?
             WHERE github_id=?
-        """, (
+        ''', (
             user['username'],
             user['email'],
             user['avatar_url'],
+            user['role'],
             user['last_login_at'],
             user['github_id']
         ))
+        user_id = existing[0]
     else:
+        # Insert new user
         c.execute('''
-            INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO users (id, github_id, username, email, avatar_url, role, is_active, last_login_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             user['id'],
             user['github_id'],
@@ -95,101 +219,9 @@ def save_user(user):
             user['last_login_at'],
             user['created_at']
         ))
+        user_id = user['id']
 
     conn.commit()
     conn.close()
 
-
-def get_user_by_github_id(github_id):
-    conn = get_db()
-    c = conn.cursor()
-    c.execute("SELECT * FROM users WHERE github_id=?", (github_id,))
-    row = c.fetchone()
-    conn.close()
-    return row
-
-
-# =========================
-# PROFILE FUNCTIONS
-# =========================
-def save_profile(p):
-    conn = get_db()
-    c = conn.cursor()
-
-    c.execute("SELECT * FROM profiles WHERE name=?", (p['name'],))
-    existing = c.fetchone()
-
-    if existing:
-        conn.close()
-        return dict(zip([d[0] for d in c.description], existing)), True
-
-    c.execute('''
-        INSERT INTO profiles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ''', tuple(p.values()))
-
-    conn.commit()
-    conn.close()
-    return p, False
-
-
-def delete_profile(id):
-    conn = get_db()
-    c = conn.cursor()
-    c.execute("DELETE FROM profiles WHERE id=?", (id,))
-    conn.commit()
-    deleted = c.rowcount > 0
-    conn.close()
-    return deleted
-
-
-def get_all_profiles(filters, sort_by, order, page, limit):
-    conn = get_db()
-    c = conn.cursor()
-
-    where = []
-    params = []
-
-    if filters:
-        if 'gender' in filters:
-            where.append("gender=?")
-            params.append(filters['gender'])
-
-        if 'age_group' in filters:
-            where.append("age_group=?")
-            params.append(filters['age_group'])
-
-        if 'country_id' in filters:
-            where.append("country_id=?")
-            params.append(filters['country_id'])
-
-        if 'min_age' in filters:
-            where.append("age>=?")
-            params.append(filters['min_age'])
-
-        if 'max_age' in filters:
-            where.append("age<=?")
-            params.append(filters['max_age'])
-
-    where_sql = " AND ".join(where) if where else "1=1"
-
-    c.execute(f"SELECT COUNT(*) FROM profiles WHERE {where_sql}", params)
-    total = c.fetchone()[0]
-
-    offset = (page - 1) * limit
-
-    query = f"""
-    SELECT id, name, gender, age, age_group, country_id, created_at
-    FROM profiles
-    WHERE {where_sql}
-    ORDER BY {sort_by} {order}
-    LIMIT ? OFFSET ?
-    """
-
-    c.execute(query, params + [limit, offset])
-    rows = c.fetchall()
-
-    conn.close()
-
-    return [dict(zip(
-        ['id','name','gender','age','age_group','country_id','created_at'], r
-    )) for r in rows], total
+    return get_user_by_id(user_id)
